@@ -12,6 +12,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/options.hpp"
@@ -84,7 +85,6 @@ struct DenseSource {
 };
 
 struct Tier {
-    uint8_t* device = nullptr;
     core::RamAllocation ram;
     core::RamPin pin;
     ~Tier() { if (ram.data()) core::unpin_ram(ram.data(), pin); }
@@ -146,12 +146,14 @@ public:
         const int base = req.vram_reserve_given ? std::max(0,req.vram_reserve_mib) : 1024;
         const uint64_t reserve = uint64_t(base)<<20;
         const bool fp8 = req.kv == "fp8";
-        const uint64_t cache_bytes = uint64_t(context_)*(kv_layers*(fp8 ? fp8_row_bytes : 1280)+int(req.draft)*1280);
         const uint64_t draft_bytes = req.draft ? layer_bytes : 0;
-        const uint64_t per_slot = cache_bytes + std::max(req.spec,1)*sizeof(Recurrent) + sizeof(Work);
+        const uint64_t per_slot = std::max(req.spec,1)*sizeof(Recurrent) + sizeof(Work);
         if (core::gpu_mem_info(&free,&total) != cudaSuccess ||
             free < src.cursor + reserve + draft_bytes + per_slot*req.sessions)
             return {Status::Refused, "nemochonk: insufficient free VRAM for BF16 trunk, cache and reserve"};
+        // A newly allocated weight arena may not appear in the card-wide reading
+        // until the loader writes it. Account for it even if that reading lags.
+        const uint64_t after_weights = free-src.cursor-draft_bytes-per_slot*req.sessions;
         src.arena = static_cast<uint8_t*>(take(src.cursor));
         src.cursor = 0;
         net_ = bind_network(src);
@@ -185,8 +187,23 @@ public:
         if (core::gpu_mem_info(&free,&total) != cudaSuccess)
             return {Status::Error,"nemochonk: cannot query device memory"};
         const uint64_t leave = reserve + core::pin_mapping_bytes(layer_bytes*moe_layers);
-        if (free < leave) return {Status::Refused,"nemochonk: insufficient VRAM for mapped expert tables"};
-        const int room = int(std::min<uint64_t>(Placement::total,(free-leave)/kExpertBytes));
+        const auto room_after_load = std::min<uint64_t>(free,after_weights);
+        if (room_after_load < leave) return {Status::Refused,"nemochonk: insufficient VRAM for mapped expert tables"};
+        const uint64_t budget = room_after_load-leave;
+        const auto gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+        core::KvFloorShape shape;
+        shape.plan.slots = req.sessions;
+        shape.plan.context = context_;
+        shape.plan.conv = [gran,fp8,draft=bool(req.draft)](int64_t n) -> uint64_t {
+            if (!gran) return 0; // Plain arrays were fully allocated in make_session.
+            return kv_layers*core::kv_pages(n*(fp8 ? fp8_row_bytes : 1280),gran) +
+                   (draft ? core::kv_pages(n*1280,gran) : 0);
+        };
+        const bool fixed = req.expert_cache > 0 || req.diag_tier_vram >= 0;
+        const uint64_t floor = shape.plan.bytes(req.kv_floor);
+        const uint64_t one = shape.plan.conv(context_);
+        const uint64_t minimum = fixed ? std::max(floor,one) : floor;
+        const int room = int(std::min<uint64_t>(Placement::total,(budget-std::min(budget,minimum))/kExpertBytes));
         int slots = req.expert_cache > 0 ? req.expert_cache : room;
         if (req.diag_tier_vram >= 0) {
             if (req.diag_tier_vram > expert_count) return {Status::Refused,"nemochonk: invalid fixed tier size"};
@@ -194,41 +211,57 @@ public:
         }
         if (slots > room)
             return {Status::Refused,"nemochonk: only "+std::to_string(room)+" expert slots fit in free VRAM"};
+        const auto avail = platform::available_memory();
+        uint64_t ram_limit = layer_bytes*moe_layers;
+        if (avail) ram_limit = std::min(ram_limit,core::ram_tier_room(avail,core::kPostPlanHostBytes,true));
+        if (req.resident_budget) ram_limit = std::min<uint64_t>(ram_limit,req.resident_budget);
+        const int permanent = fixed ? slots : Placement::total-int(ram_limit/kExpertBytes);
+        const uint64_t ram = uint64_t(Placement::total-slots)*kExpertBytes;
+        if (ram > ram_limit)
+            return {Status::Refused,"nemochonk: insufficient RAM for mapped experts ("+std::to_string(ram>>20)+" MiB)"};
+        const uint64_t pool_bytes = std::min(shape.plan.bytes(core::kKvFloorFull),
+                                             budget-uint64_t(permanent)*kExpertBytes);
+        if (auto why = core::kv_pool_context_refusal("",shape.plan,pool_bytes); !why.empty())
+            return {Status::Refused,why};
+        place_.pool.pool.set_budget(pool_bytes);
+        shape.after = leave+uint64_t(slots)*kExpertBytes;
+        if (!core::hold_kv_floor(place_.pool,req.kv_floor,shape,pool_bytes,err))
+            return {Status::Refused,err};
+        place_.floor_bytes = floor;
         // The usual CLI, learned and installed profiles take precedence over a pack's portable copy.
         const auto profile = req.expert_profile.empty() ? pack.range("experts.profile")
                                                        : core::FileRange(req.expert_profile);
         if (!profile.whole() && profile.bytes > 5*sizeof(uint32_t)+Placement::total*8)
             return {Status::Refused,"nemochonk: oversized embedded expert profile"};
         place_.init(slots,profile);
+        const auto runs = place_.allocate(budget);
         place_.enable_save(req.expert_profile_save,req.expert_profile_save_min);
-        const uint64_t ram = uint64_t(Placement::total-slots)*kExpertBytes, avail = platform::available_memory();
-        if ((req.resident_budget && ram > req.resident_budget) ||
-            (avail && ram > core::ram_tier_room(avail,core::kPostPlanHostBytes,true)))
-            return {Status::Refused,"nemochonk: insufficient RAM for mapped experts ("+std::to_string(ram>>20)+" MiB)"};
         reads.planned_ram_bytes = ram;
         const int file = reads.file(routed->path);
         for (int l = 0; l < moe_layers; ++l) {
             auto& t = tiers_[l];
             auto first = place_.homes.begin()+l*expert_count;
             const size_t hot = std::count(first, first+expert_count,0)*size_t(kExpertBytes);
-            if (hot) t.device = static_cast<uint8_t*>(take(hot));
             if (hot < layer_bytes && !t.ram.allocate(layer_bytes-hot))
                 return {Status::Error,"nemochonk: RAM allocation failed"};
-            size_t dev_off = 0, ram_off = 0;
+            size_t ram_off = 0;
             for (int e = 0; e < expert_count;) {
-                int end = e+1;
-                while (end < expert_count && first[end] == first[e]) ++end;
+                auto* dst = const_cast<uint8_t*>(place_.addresses[l*expert_count+e]);
+                int end = std::min(expert_count,e+runs[l*expert_count+e]);
+                if (!dst) while (end < expert_count && first[end] == first[e]) ++end;
                 core::LoadItem item;
                 item.file = file;
                 item.off = routed->offset + l*layer_bytes + size_t(e)*kExpertBytes;
                 item.bytes = size_t(end-e)*kExpertBytes;
-                if (first[e] == 0) { item.dev = t.device+dev_off; dev_off += item.bytes; }
+                if (dst) item.dev = dst;
                 else { item.host = t.ram.data()+ram_off; ram_off += item.bytes; }
                 reads.add(item);
                 e = end;
             }
         }
         log::info("basalt nemochonk", "%d MXFP4 experts on device, %d in RAM",slots,Placement::total-slots);
+        log::info("basalt nemochonk", "KV pool %llu MiB, floor %llu MiB, %llu MiB per full slot",
+                  (unsigned long long)(pool_bytes>>20),(unsigned long long)(floor>>20),(unsigned long long)(one>>20));
         return {};
     } catch (const std::exception& e) { return {Status::Error,std::string("nemochonk: ")+e.what()}; }
 
@@ -244,10 +277,9 @@ public:
                 if (!alias || t.pin.registered_bytes < t.ram.bytes())
                     return {Status::Error,"nemochonk: cannot map the expert RAM tier: "+t.pin.refused};
             }
-            int gpu = 0, cpu = 0;
+            int cpu = 0;
             for (int e = 0; e < expert_count; ++e, ++id)
-                place_.addresses[id] = place_.homes[id] == 0 ? t.device + size_t(gpu++)*kExpertBytes :
-                                                             alias + size_t(cpu++)*kExpertBytes;
+                if (!place_.addresses[id]) place_.addresses[id] = alias + size_t(cpu++)*kExpertBytes;
         }
         if (cudaMemcpy(place_.table,place_.addresses.data(),Placement::total*sizeof(uint8_t*),cudaMemcpyHostToDevice) != cudaSuccess)
             return {Status::Error,"nemochonk: could not upload expert addresses"};

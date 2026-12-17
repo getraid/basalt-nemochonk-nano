@@ -30,7 +30,9 @@ Earlier text-only packs still run with vision and speculation disabled.
 | `--spec 2` to `--spec 4` | Propose up to one to three tokens and verify with the target. Packs with MTP default to 4. |
 | `--kv bf16` | Use the default 10,240 bytes per token for target attention. |
 | `--kv fp8` | Experimental E4M3 target KV and index cache, 5,280 bytes per token. |
-| `--max-running N` | Interleave up to four independent sessions on one GPU. Each reserves its own context and state. |
+| `--max-running N` | Interleave up to four independent sessions on one GPU. They share the KV budget and keep separate state. |
+| `--kv-pool on` | Grow and trim the positional caches with the conversation (default). |
+| `--kv-pool N` or `full` | Hold pages for at least N tokens across slots, or for every slot at maximum context. |
 
 Use OpenAI-style `image_url` content parts with base64 data URLs for local image requests.
 The encoder merges 2×2 patches, inserts a learned row separator between lines and returns
@@ -83,6 +85,13 @@ table and routing choices stay unchanged. To save a personal order, run the serv
 `--expert-profile-save PATH` using a separate writable file. This records the cumulative
 frequency ranking on exit and every 10 minutes between requests. The next start reads it
 unless `--expert-profile` names a different file. See [fidelity and calibration](../precision/nemochonk.md).
+
+Each slot reserves virtual addresses for the full context. Physical pages for the eight
+attention caches and optional draft cache grow on demand with CUDA virtual memory management.
+With automatic placement, blocks of up to 16 experts move to mapped RAM to make room and
+return when the cache shrinks. An explicit expert count stays fixed. The pool must fit one
+complete conversation at startup. Concurrent conversations share its capacity. On drivers
+without virtual memory management, caches use full allocations.
 
 The active slot's checkpoints each contain about 30.2 MiB of recurrent state and convolution
 history. KV and index rows stay on the card until a conversation is parked. Set

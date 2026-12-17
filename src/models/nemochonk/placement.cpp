@@ -1,4 +1,5 @@
 #include "placement.hpp"
+#include "experts.hpp"
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_map.hpp"
@@ -38,14 +39,121 @@ void Placement::init(int requested, const core::FileRange& profile) {
         for (auto [l,e] : prior_) {
             if (!left) break;
             homes[l*expert_count+e] = device;
+            order_.push_back(l*expert_count+e);
             --left;
         }
     }
     // Distribute any slots without a prior evenly across the routed layers.
     for (int e = 0; e < expert_count && left; ++e)
         for (int l = 0; l < moe_layers && left; ++l)
-            if (auto& h = homes[l*expert_count+e]; h == host) { h = device; --left; }
+            if (auto& h = homes[l*expert_count+e]; h == host) {
+                h = device;
+                order_.push_back(l*expert_count+e);
+                --left;
+            }
     check(cudaMemset(counts,0,2*total*sizeof(uint32_t)));
+}
+
+Placement::BlockStorage::~BlockStorage() {
+    if (gpu) cudaFree(gpu);
+    if (ram.data()) core::unpin_ram(ram.data(),pin);
+}
+
+std::vector<int> Placement::allocate(uint64_t budget) {
+    budget_ = budget;
+    initial_ = slots;
+    std::vector<int> runs(total,1);
+    const int permanent = int(std::min<uint64_t>(slots,(budget-pool.pool.budget())/kExpertBytes));
+    // Keep the bulk load contiguous. Only the lowest ranks needed for KV
+    // growth split into smaller, independently releasable allocations.
+    for (int first = 0; first < slots;) {
+        const int n = first < permanent ? permanent : std::min(16,slots-first);
+        auto& b = *blocks_.emplace_back(std::make_unique<BlockStorage>());
+        b.count = n;
+        check(cudaMalloc(reinterpret_cast<void**>(&b.gpu),size_t(n)*kExpertBytes));
+        std::sort(order_.begin()+first,order_.begin()+first+n);
+        for (int i = n-1; i >= 0; --i) {
+            const int id = order_[first+i];
+            addresses[id] = b.gpu+size_t(i)*kExpertBytes;
+            if (i+1 < n && order_[first+i+1] == id+1) runs[id] += runs[id+1];
+        }
+        first += n;
+    }
+    resident_ = blocks_.size();
+    return runs;
+}
+
+uint64_t Placement::wanted(uint64_t growth) const {
+    const uint64_t demand = uint64_t(initial_)*kExpertBytes + std::max(floor_bytes,pool.pool.taken()+growth);
+    return demand > budget_ ? demand-budget_ : 0;
+}
+
+bool Placement::move_block(BlockStorage& b, bool promote, cudaStream_t stream) {
+    const size_t bytes = size_t(b.count)*kExpertBytes;
+    if (promote) {
+        if (cudaMalloc(reinterpret_cast<void**>(&b.gpu),bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        check(cudaMemcpyAsync(b.gpu,b.ram.data(),bytes,cudaMemcpyHostToDevice,stream));
+    } else {
+        if (!b.ram.allocate(bytes)) return false;
+        b.pin = core::pin_ram(b.ram,{},true,&b.alias);
+        if (!b.alias || b.pin.registered_bytes < bytes) {
+            core::unpin_ram(b.ram.data(),b.pin);
+            b.ram.reset();
+            return false;
+        }
+        check(cudaMemcpyAsync(b.ram.data(),b.gpu,bytes,cudaMemcpyDeviceToHost,stream));
+    }
+    // Swaps can change the owner of any physical slot. Resolve the current
+    // owners by address before freeing the old mapping, including on return.
+    const auto* src = promote ? b.alias : b.gpu;
+    const auto* dst = promote ? b.gpu : b.alias;
+    int moved = 0;
+    for (int i = 0; i < total; ++i) {
+        const auto offset = uintptr_t(addresses[i])-uintptr_t(src);
+        if (offset >= bytes) continue;
+        addresses[i] = dst+offset;
+        homes[i] = promote ? device : host;
+        ++moved;
+    }
+    check(cudaMemcpyAsync(table,addresses.data(),total*sizeof(uint8_t*),cudaMemcpyHostToDevice,stream));
+    check(cudaStreamSynchronize(stream));
+    if (moved != b.count) throw std::runtime_error("inconsistent expert addresses during KV resize");
+    if (promote) {
+        core::unpin_ram(b.ram.data(),b.pin);
+        b.ram.reset();
+        b.alias = nullptr;
+    } else {
+        check(cudaFree(b.gpu));
+        b.gpu = nullptr;
+    }
+    slots += promote ? moved : -moved;
+    return true;
+}
+
+bool Placement::lend(uint64_t growth, cudaStream_t stream) {
+    if (growth > pool.pool.free()) return false;
+    const uint64_t need = std::max(floor_bytes,pool.pool.taken()+growth);
+    if (uint64_t(slots)*kExpertBytes + need <= budget_) return true;
+    refresh(stream);
+    while (uint64_t(slots)*kExpertBytes + need > budget_) {
+        if (!resident_ || !move_block(*blocks_[resident_-1],false,stream)) return false;
+        --resident_;
+    }
+    return true;
+}
+
+void Placement::reclaim(cudaStream_t stream) {
+    const uint64_t used = std::max(floor_bytes,pool.pool.taken());
+    while (resident_ < blocks_.size()) {
+        auto& b = *blocks_[resident_];
+        if (uint64_t(slots+b.count)*kExpertBytes + used > budget_) break;
+        refresh(stream);
+        if (!move_block(b,true,stream)) break;
+        ++resident_;
+    }
 }
 
 void Placement::refresh(cudaStream_t stream) {

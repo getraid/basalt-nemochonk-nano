@@ -30,18 +30,35 @@ void check_cuda(cudaError_t e) {
 
 class Fixture final : public CheckpointSession {
 public:
-    Fixture(bool fp8, bool mtp) : CheckpointSession(capacity,fp8) {
+    Fixture(bool fp8, bool mtp, core::SharedKvPool& pool) : CheckpointSession(capacity,fp8), pool_(pool) {
         check_cuda(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
         check_cuda(cudaMalloc(&states_, sizeof(Recurrent)));
         if (mtp) check_cuda(cudaMalloc(&mtp_hidden_,width*sizeof(float)));
-        check_cuda(cudaMalloc(&kv_, cells_bytes(capacity)));
+        reserve_kv();
+        const auto all = pooled_.pages_growth(capacity);
+        pool_.pool.set_budget(all);
+        check(kv_back(1));
+        if (all > pooled_.backing()) {
+            pool_.pool.set_budget(pool_.pool.taken());
+            require(kv_back(capacity).status == model::Status::Refused && pooled_.backed() == 1,"KV refusal");
+            pool_.pool.set_budget(all);
+        }
+        check(kv_back(capacity));
+        require(pool_.pool.taken() == all,"KV growth");
     }
     ~Fixture() override {
         if (mtp_hidden_) cudaFree(mtp_hidden_);
-        cudaFree(kv_);
         cudaFree(states_);
         cudaStreamDestroy(st_);
     }
+    core::SharedKvPool& pool_;
+    model::Result kv_back(int64_t positions) override {
+        std::string err;
+        bool refused;
+        if (pooled_.back(positions,pool_,st_,refused,err)) return {};
+        return {refused ? model::Status::Refused : model::Status::Error,err};
+    }
+    void kv_trim(int64_t n) override { pooled_.trim(n,pool_); }
     model::Result prefill_chunk(const model::PrefillRequest&) override { return {model::Status::NotImplemented, ""}; }
     model::Result decode_window(const model::DecodeRequest&) override { return {model::Status::NotImplemented, ""}; }
 
@@ -52,15 +69,14 @@ public:
         has_logits_ = true;
     }
     void fill_cache(bool clear) {
-        auto* current = kv_;
+        check(kv_back(capacity));
         for (int l = 0; l < cache_layers(); ++l) {
             std::vector<uint16_t> data(size_t(capacity)*cache_words(l));
             if (!clear)
                 for (size_t i = 0; i < data.size(); ++i) data[i] = uint16_t(101 * i + 257 * l);
-            check_cuda(cudaMemcpyAsync(current, data.data(), data.size() * sizeof(uint16_t),
+            check_cuda(cudaMemcpyAsync(kv_[l], data.data(), data.size() * sizeof(uint16_t),
                                        cudaMemcpyHostToDevice, st_));
             check_cuda(cudaStreamSynchronize(st_));
-            current += data.size();
         }
     }
     void verify(int pos, int tag) {
@@ -74,13 +90,11 @@ public:
             check_cuda(cudaMemcpy(hidden.data(),mtp_hidden_,hidden.size(),cudaMemcpyDeviceToHost));
             require(std::all_of(hidden.begin(),hidden.end(),[tag](uint8_t b) { return b == tag; }),"bad MTP hidden");
         }
-        auto* current = kv_;
         for (int l = 0; l < cache_layers(); ++l) {
             std::vector<uint16_t> data(size_t(pos-int(l==kv_layers))*cache_words(l));
-            check_cuda(cudaMemcpyAsync(data.data(), current, data.size() * sizeof(uint16_t),
+            check_cuda(cudaMemcpyAsync(data.data(), kv_[l], data.size() * sizeof(uint16_t),
                                        cudaMemcpyDeviceToHost, st_));
             check_cuda(cudaStreamSynchronize(st_));
-            current += size_t(capacity)*cache_words(l);
             for (size_t i = 0; i < data.size(); ++i)
                 require(data[i] == uint16_t(101 * i + 257 * l), "bad key, value, or index key");
         }
@@ -88,7 +102,8 @@ public:
 };
 
 void run(bool fp8, bool mtp) {
-    Fixture session(fp8,mtp);
+    core::SharedKvPool pool;
+    Fixture session(fp8,mtp,pool);
     core::SavedConversation image;
     std::vector<int64_t> prompt(turn + 1, 1500);
     prompt[0] = 1;
@@ -165,6 +180,8 @@ void run(bool fp8, bool mtp) {
     image = cache.take(slot.index);
     require(image.from_slot && !cache.slot_size(), "wrong parked slot");
     session.fill_cache(true);
+    session.kv_trim(0);
+    require(pool.pool.taken() == 0,"trim left pool charged");
     session.set_position(2, 0);
     auto& kv = image.kv;
     kv.back().format++;

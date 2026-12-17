@@ -4,6 +4,7 @@
 
 #include <cstring>
 #include <new>
+#include <stdexcept>
 #include <type_traits>
 
 namespace basalt::models::nemochonk {
@@ -28,10 +29,10 @@ Result copy_error(cudaError_t e) {
 // A layer's rows may span several host segments. The session stream orders the copies
 // with pending graph writes. Drain it on failure too, before any host buffers are released.
 template <class Cells>
-Result transfer(Cells& cells, uint16_t* device, int context, cudaStream_t stream) {
+Result transfer(Cells& cells, uint16_t* const* device, cudaStream_t stream) {
     cudaError_t e = cudaSuccess;
     for (auto& layer : cells) {
-        auto* base = reinterpret_cast<uint8_t*>(device);
+        auto* base = reinterpret_cast<uint8_t*>(*device++);
         const bool ok = layer.k.visit(0, layer.k.size(), [&](auto* p, size_t n, size_t offset) {
             if constexpr (std::is_const_v<Cells>)
                 e = cudaMemcpyAsync(base + offset, p, n, cudaMemcpyHostToDevice, stream);
@@ -43,7 +44,6 @@ Result transfer(Cells& cells, uint16_t* device, int context, cudaStream_t stream
             if (e == cudaSuccess) e = cudaErrorInvalidValue;
             break;
         }
-        device += size_t(context) * layer.head_dim;
     }
     const auto done = cudaStreamSynchronize(stream);
     if (e != cudaSuccess) return copy_error(e);
@@ -51,6 +51,14 @@ Result transfer(Cells& cells, uint16_t* device, int context, cudaStream_t stream
 }
 
 }  // namespace
+
+void CheckpointSession::reserve_kv() {
+    std::string err;
+    for (int l = 0; l < cache_layers(); ++l) {
+        kv_[l] = static_cast<uint16_t*>(pooled_.add(cache_words(l)*sizeof(uint16_t),context_,err));
+        if (!kv_[l]) throw std::runtime_error("cannot reserve KV range: "+err);
+    }
+}
 
 size_t CheckpointSession::running_bytes() const {
     return sizeof(Head) + sizeof(Recurrent) + (mtp_hidden_ ? width*sizeof(float) : 0);
@@ -85,7 +93,7 @@ model::Result CheckpointSession::running_restored(int64_t pos, const uint8_t* he
     has_logits_ = false;
     Head h{};
     if (head) std::memcpy(&h, head, sizeof(h));
-    if (pos < 0 || pos > context_ || pos > rows ||
+    if (pos < 0 || pos > context_ || pos > rows || pos > pooled_.backed() ||
         h.format != uint32_t(kFormat+int(mtp_hidden_ != nullptr)+2*int(fp8_)) || h.next != pos)
         return {Status::Error, "nemochonk: incompatible checkpoint or missing positional cache"};
     next_ = static_cast<int>(pos);
@@ -98,7 +106,7 @@ size_t CheckpointSession::cells_bytes(int64_t positions) const {
 }
 
 model::Result CheckpointSession::save_cells(std::vector<core::ConversationKv>& cells, int64_t positions) try {
-    if (positions < 0 || positions > context_ || positions > next_ || !kv_)
+    if (positions < 0 || positions > context_ || positions > next_ || positions > pooled_.backed())
         return {Status::Error, "nemochonk: missing positional cache at requested length"};
     std::vector<core::ConversationKv> saved(static_cast<size_t>(cache_layers()));
     for (int i = 0; i < cache_layers(); ++i) {
@@ -110,7 +118,7 @@ model::Result CheckpointSession::save_cells(std::vector<core::ConversationKv>& c
         layer.page_size = 1;
         layer.k.resize_for_overwrite(size_t(positions)*layer.head_dim*sizeof(uint16_t));
     }
-    if (Result r = transfer(saved, kv_, context_, st_); !r.ok()) return r;
+    if (Result r = transfer(saved, kv_, st_); !r.ok()) return r;
     // The pair of the last target row needs the next token, which is not
     // part of this prefix. Never persist an unverified proposal in its place.
     if (mtp_hidden_ && positions > 0) {
@@ -125,7 +133,7 @@ model::Result CheckpointSession::save_cells(std::vector<core::ConversationKv>& c
 }
 
 model::Result CheckpointSession::restore_cells(const std::vector<core::ConversationKv>& cells, int64_t positions) {
-    if (positions < 0 || positions > context_ || cells.size() != size_t(cache_layers()) || !kv_)
+    if (positions < 0 || positions > context_ || cells.size() != size_t(cache_layers()) || !kv_[0])
         return {Status::Error, "nemochonk: invalid positional cache size"};
     // Validate every layer before overwriting any of the current conversation.
     for (int i = 0; i < cache_layers(); ++i) {
@@ -137,9 +145,10 @@ model::Result CheckpointSession::restore_cells(const std::vector<core::Conversat
             !layer.pooled.empty() || layer.pooled_rows || layer.idx_dim)
             return {Status::Error, "nemochonk: incompatible parked attention cache"};
     }
+    if (auto r = kv_back(positions); !r.ok()) return r;
     next_ = restored_rows_ = -1;
     has_logits_ = false;
-    if (Result r = transfer(cells, kv_, context_, st_); !r.ok()) return r;
+    if (Result r = transfer(cells, kv_, st_); !r.ok()) return r;
     restored_rows_ = static_cast<int>(positions);
     return {};
 }

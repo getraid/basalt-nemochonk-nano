@@ -2,6 +2,7 @@
 
 #include "nano.hpp"
 #include "attention.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 
 namespace basalt::models::nemochonk {
@@ -15,7 +16,9 @@ protected:
     const bool fp8_;
     cudaStream_t st_ = nullptr;
     Recurrent* states_ = nullptr;
-    uint16_t* kv_ = nullptr;
+    core::PooledKv pooled_;
+    uint16_t* kv_[kv_layers+1]{};
+    void reserve_kv();
     float* mtp_hidden_ = nullptr;
     int cache_layers() const { return kv_layers + (mtp_hidden_ ? 1 : 0); }
     // The drafter uses its own BF16 cache independently of the target KV type.

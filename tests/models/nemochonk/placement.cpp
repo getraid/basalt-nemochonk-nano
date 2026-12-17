@@ -106,6 +106,29 @@ void run() {
     embedded.init(1,basalt::core::FileRange(path.string(),6,raw.size()));
     require(embedded.homes == reloaded.homes);
     require(std::filesystem::remove(path));
+    {
+        Placement elastic;
+        elastic.counts = p.counts;
+        elastic.table = p.table;
+        elastic.changes = p.changes;
+        elastic.init(17,{});
+        elastic.pool.pool.set_budget(16ull*bytes);
+        elastic.allocate(17ull*bytes);
+        require(elastic.slots == 17 && !elastic.lend(17ull*bytes,stream));
+        const int last = 16*expert_count;
+        check(cudaMemcpy(const_cast<uint8_t*>(elastic.addresses[last]),a.data(),bytes,cudaMemcpyHostToDevice));
+        require(elastic.lend(bytes,stream));
+        require(elastic.slots == 1 && elastic.homes[last] != 0 && elastic.homes[0] == 0);
+        // Simulate adaptive reassignment of a borrowed slot before it comes back.
+        std::swap(elastic.addresses[last],elastic.addresses[chosen]);
+        elastic.reclaim(stream);
+        require(elastic.slots == 17 && elastic.homes[chosen] == 0 && elastic.homes[last] != 0);
+        const uint8_t* current = nullptr;
+        check(cudaMemcpy(&current,p.table+chosen,sizeof(current),cudaMemcpyDeviceToHost));
+        require(current == elastic.addresses[chosen]);
+        check(cudaMemcpy(got.data(),current,bytes,cudaMemcpyDeviceToHost));
+        require(got == a);
+    }
     check(cudaFree(gpu));
     check(cudaFreeHost(ram));
     check(cudaFree(p.table));

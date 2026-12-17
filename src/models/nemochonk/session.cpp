@@ -87,7 +87,7 @@ class Session final : public CheckpointSession {
         for (const auto& b : net_.blocks) {
             const Verification save{verify ? snapshots_ : nullptr,gdp};
             DeltaState* recurrent = b.delta.gate ? &states_->layers[gdp++] : nullptr;
-            auto* cache = recurrent ? nullptr : kv_ + size_t(attention_layer++)*context_*cache_words(0);
+            auto* cache = recurrent ? nullptr : kv_[attention_layer++];
             mixer(b,w_,recurrent,cache,scratch_,context_,bucket,n,st_,save,fp8_);
             record();
             if (b.w1) {
@@ -97,7 +97,7 @@ class Session final : public CheckpointSession {
         }
     }
 
-    uint16_t* draft_kv() const { return kv_+size_t(kv_layers)*context_*cache_words(0); }
+    uint16_t* draft_kv() const { return kv_[kv_layers]; }
 
     // The CLI commits by supplying the next position. The server calls
     // decode_kept explicitly. Both select the same state snapshot.
@@ -217,7 +217,7 @@ public:
             check(cudaMemcpy(positions_,positions.data(),context*sizeof(int),cudaMemcpyHostToDevice));
             check(cudaMemset(mtp_hidden_,0,width*sizeof(float)));
         }
-        kv_ = buffers_.take<uint16_t>(cells_bytes(context)/sizeof(uint16_t));
+        reserve_kv();
         scratch_ = buffers_.take<uint8_t>(std::max(attention_scratch_bytes(context),experts_scratch_bytes(prompt_rows)));
         logits_ = buffers_.take<float>(window_*vocab);
         pick_ = buffers_.take<int>(window_);
@@ -243,6 +243,7 @@ public:
     }
     Result prefill_embeddings(const float* rows, int n, int64_t pos, model::ImageGrid) override try {
         if (!rows || n < 1 || pos < 0 || pos > context_-n) return error("invalid vision span");
+        if (auto r = kv_back(pos+n); !r.ok()) return r;
         for (int done = 0; done < n;) {
             const int count = std::min(n-done,trace_ ? trace_rows : prompt_rows);
             advance(nullptr,int(pos)+done,count,false,rows+size_t(done)*width);
@@ -256,6 +257,7 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (r.n_images || !r.tokens || r.pos < 0 || r.n_tokens < 0 || r.pos > context_-r.n_tokens)
             return error("invalid text prompt or context exceeded");
+        if (auto b = kv_back(r.pos+r.n_tokens); !b.ok()) return b;
         for (int i = 0; i < r.n_tokens;) {
             if (r.stop && r.stop()) return {};
             const int rows = std::min(r.n_tokens-i,trace_ ? trace_rows : prompt_rows);
@@ -274,6 +276,7 @@ public:
             return error("invalid verification window");
         if (r.history_len < 0 || r.history_len > context_)
             return error("invalid penalty history");
+        if (auto b = kv_back(r.pos+rows); !b.ok()) return b;
         advance(r.tokens,int(r.pos),rows,true);
         const int count = logit_rows_ = r.row_tokens ? rows : 1;
         const int first = rows-count;
@@ -317,6 +320,7 @@ public:
         commit_prefix(int(pos));
         offered_ = std::max(0,std::min({n,window_-1,context_-int(pos)-1}));
         if (!offered_) return {};
+        if (auto b = kv_back(pos+offered_); !b.ok()) return b;
         anchor_ = anchor;
         check(cudaMemcpyAsync(proposals_,&anchor_,sizeof(int),cudaMemcpyHostToDevice,st_));
         propose(0);
@@ -397,7 +401,44 @@ public:
     std::vector<CardExperts> experts_by_card() const override {
         return {{0,place_.slots,uint64_t(place_.slots)*kExpertBytes}};
     }
-    std::vector<CardKv> kv_by_card() const override { return {{0,cells_bytes(context_)}}; }
+    Result kv_back(int64_t positions) override try {
+        if (positions < 0 || positions > context_) return error("invalid KV request");
+        if (positions <= pooled_.backed()) return {};
+        auto& pool = place_.pool;
+        const auto growth = pooled_.growth(positions);
+        if (growth && !place_.lend(growth,st_)) {
+            place_.reclaim(st_);
+            return {Status::Refused,"nemochonk: insufficient KV or mapped expert space"};
+        }
+        bool refused = false;
+        std::string err;
+        const int64_t before = pooled_.backed();
+        // Bound each allocation so a shorter successor can release a long prompt's tail.
+        while (positions > pooled_.backed()) {
+            const auto end = std::min(positions,pooled_.backed()+8192);
+            if (!pooled_.back(end,pool,st_,refused,err)) {
+                pooled_.trim(before,pool);
+                place_.reclaim(st_);
+                return {refused && pooled_.usable() ? Status::Refused : Status::Error,"nemochonk: "+err};
+            }
+        }
+        return {};
+    } catch (const std::exception& e) { return error(e.what()); }
+    void kv_trim(int64_t positions) override {
+        pooled_.trim(positions,place_.pool);
+    }
+    uint64_t kv_room_wanted(int64_t positions) override {
+        return place_.wanted(pooled_.growth(std::min<int64_t>(positions,context_)));
+    }
+    void kv_room_take() override { place_.reclaim(st_); }
+    std::string kv_pool_line() const override {
+        return "KV pool "+std::to_string(place_.pool.pool.free()>>20)+" MiB free, slot backs "+
+               std::to_string(pooled_.backed())+" positions ("+std::to_string(pooled_.backing()>>20)+" MiB)";
+    }
+    std::vector<CardKv> kv_by_card() const override { return {{0,pooled_.backing()}}; }
+    std::vector<CardKv> kv_unmapped_by_card() const override {
+        return {{0,place_.pool.reservoir.free_bytes()}};
+    }
     double off_card_expert_share() const override { return 1.-double(place_.slots)/Placement::total; }
     std::string info_words() const override {
         return "nemochonk=1 mx_vram="+std::to_string(place_.slots)+" mx_ram="+std::to_string(Placement::total-place_.slots);

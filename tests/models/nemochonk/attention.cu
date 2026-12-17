@@ -126,6 +126,45 @@ std::vector<double> reference(const Projections& x, const uint16_t* kv, int n) {
     return ref;
 }
 
+void check_selection() {
+    constexpr int stride = 1 << 20, count = 2048;
+    const int lengths[] = {2049, 6500, 32779, 65554, 262144, stride-1, stride};
+    constexpr int rows = sizeof(lengths)/sizeof(int);
+    std::mt19937 rng(624);
+    std::vector<uint32_t> keys(size_t(rows)*stride,UINT32_MAX);
+    int pos[rows];
+    for (int r = 0; r < rows; ++r) {
+        pos[r] = lengths[r]-1;
+        for (int i = 0; i < lengths[r]; ++i) {
+            const uint32_t v = rng();
+            // Partial and complete ties, nearly equal keys, and all 32 bits.
+            keys[r*stride+i] = r == 1 ? 0u : r == 4 ? v%7 : r == 5 ? (v|0xfffffc00u) : v;
+        }
+    }
+    auto* scores = allocate<uint32_t>(keys.size());
+    auto* positions = allocate<int>(rows);
+    auto* result = allocate<int>(rows*count);
+    check(cudaMemcpy(scores,keys.data(),keys.size()*sizeof(uint32_t),cudaMemcpyHostToDevice));
+    check(cudaMemcpy(positions,pos,sizeof(pos),cudaMemcpyHostToDevice));
+    select_positions(positions,scores,stride,result,rows,nullptr);
+    std::vector<int> actual(rows*count);
+    check(cudaMemcpy(actual.data(),result,actual.size()*sizeof(int),cudaMemcpyDeviceToHost));
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int> ids(lengths[r]);
+        std::iota(ids.begin(),ids.end(),0);
+        const auto* row = keys.data()+r*stride;
+        std::partial_sort(ids.begin(),ids.begin()+count,ids.end(),[row](int a, int b) {
+            return row[a] == row[b] ? a < b : row[a] > row[b];
+        });
+        if (!std::equal(ids.begin(),ids.begin()+count,actual.begin()+r*count))
+            throw std::runtime_error("incorrect sparse position or tie order");
+    }
+    check(cudaFree(scores));
+    check(cudaFree(positions));
+    check(cudaFree(result));
+    std::puts("Top 2048: all ordered IDs exact through 1048576 scores");
+}
+
 void run(bool fp8) {
     std::printf("cache: %s\n",fp8 ? "FP8" : "BF16");
     std::mt19937 rng(1731);
@@ -297,6 +336,7 @@ void run(bool fp8) {
 
 int main() {
     try {
+        check_selection();
         run(false);
         run(true);
         std::puts("PASS");

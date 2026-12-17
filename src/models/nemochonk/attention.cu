@@ -3,7 +3,8 @@
 
 #include "basalt/kernels/fp8_tma/common.cuh"
 
-#include <cub/device/device_radix_sort.cuh>
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 
 #include <algorithm>
 #include <stdexcept>
@@ -113,34 +114,152 @@ __device__ __forceinline__ float4 index_key(const Fp8Row* cache, int j, int lane
     return make_float4(v.x*s,v.y*s,v.z*s,v.w*s);
 }
 
+// Ordered IEEE bits, with signed zero sharing a rank. The caller only visits
+// the causal prefix, so masked positions cannot win even in an all-tie row.
+__device__ __forceinline__ uint32_t score_key(float f) {
+    const uint32_t bits = f == 0.f ? 0u : __float_as_uint(f);
+    return bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
+}
+
+constexpr int select_threads = 512;
+constexpr int per_thread = top / select_threads;
+constexpr int warps = select_threads / 32;
+using Scan = cub::BlockScan<int,select_threads>;
+using Sort = cub::BlockRadixSort<uint32_t,select_threads,per_thread,int>;
+
+struct Selection {
+    union {
+        struct {
+            int hist[2048];
+            typename Scan::TempStorage scan;
+            int gt[warps], eq[warps];
+        } radix;
+        typename Sort::TempStorage sort;
+    };
+    uint32_t prefix;
+    int need;
+    int ids[top];
+};
+
+// Find the Kth score by refining just its bin. A warp aggregates repeated
+// digits before touching the histogram (in particular the indexer's zeros).
+__device__ __forceinline__ void choose(int tid, const uint32_t* keys, int n, int* out, Selection& s) {
+    if (n <= top) return;
+    auto& a = s.radix;
+    if (tid == 0) { s.prefix = 0; s.need = top; }
+    const int lane = tid % 32, warp = tid / 32;
+    uint32_t mask = 0;
+#pragma unroll
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const int bins = pass == 2 ? 1024 : 2048;
+        for (int i = tid; i < bins; i += select_threads) a.hist[i] = 0;
+        __syncthreads();
+        const uint32_t prefix = s.prefix;
+        const int need = s.need;
+        for (int j = tid; j < n; j += select_threads) {
+            const uint32_t key = keys[j];
+            if ((key & mask) == prefix) {
+                const int digit = (key >> shift) & (bins-1);
+                const unsigned group = __match_any_sync(__activemask(),digit);
+                if (lane == __ffs(group)-1) atomicAdd(a.hist+digit,__popc(group));
+            }
+        }
+        __syncthreads();
+        int counts[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int bin = bins-1-(4*tid+i);
+            counts[i] = bin >= 0 ? a.hist[bin] : 0;
+        }
+        int above[4];
+        Scan(a.scan).ExclusiveSum(counts,above);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (above[i] < need && above[i]+counts[i] >= need) {
+                const uint32_t bin = bins-1-(4*tid+i);
+                s.prefix = prefix | (bin << shift);
+                s.need = need-above[i];
+            }
+        }
+        mask = ~0u << shift;
+        __syncthreads();
+    }
+    // Compact in increasing position order. Each warp has a contiguous range
+    // and independent offsets for strict winners and the first boundary ties.
+    const uint32_t cut = s.prefix;
+    const int span = ((n+select_threads-1)/select_threads)*32;
+    const int begin = warp*span, end = min(begin+span,n);
+    int gt = 0, eq = 0;
+    for (int j = begin; j < end; j += 32) {
+        const uint32_t key = j+lane < end ? keys[j+lane] : 0;
+        gt += __popc(__ballot_sync(0xffffffffu,key > cut));
+        eq += __popc(__ballot_sync(0xffffffffu,j+lane < end && key == cut));
+    }
+    if (lane == 0) { a.gt[warp] = gt; a.eq[warp] = eq; }
+    __syncthreads();
+    gt = 0;
+    eq = top-s.need;
+#pragma unroll
+    for (int w = 0; w < warps; ++w) {
+        if (w < warp) { gt += a.gt[w]; eq += a.eq[w]; }
+    }
+    const unsigned lower = (1u << lane)-1;
+    for (int j = begin; j < end; j += 32) {
+        const uint32_t key = j+lane < end ? keys[j+lane] : 0;
+        const auto g = __ballot_sync(0xffffffffu,key > cut);
+        const auto e = __ballot_sync(0xffffffffu,j+lane < end && key == cut);
+        if (key > cut) s.ids[gt+__popc(g & lower)] = j+lane;
+        const int p = eq+__popc(e & lower);
+        if (j+lane < end && key == cut && p < top) s.ids[p] = j+lane;
+        gt += __popc(g);
+        eq += __popc(e);
+    }
+    __syncthreads();
+    // Only the winners are sorted. Preserve the old score and tie order so
+    // that the 64-key softmax reductions have exactly the same operands.
+    uint32_t k[per_thread];
+    int ids[per_thread];
+#pragma unroll
+    for (int i = 0; i < per_thread; ++i) {
+        ids[i] = s.ids[tid*per_thread+i];
+        k[i] = keys[ids[i]];
+    }
+    Sort(s.sort).SortDescendingBlockedToStriped(k,ids);
+#pragma unroll
+    for (int i = 0; i < per_thread; ++i) out[tid+i*select_threads] = ids[i];
+}
+
+__global__ void select_kernel(const int* pos, const uint32_t* keys, int stride, int* out) {
+    __shared__ Selection s;
+    const int r = blockIdx.x;
+    choose(threadIdx.x,keys+r*stride,pos[r]+1,out+r*top,s);
+}
+
 // Each lane owns four key channels. The same index key is shared by all
 // four index queries. The signed head weights apply after the positive part.
 template<class T>
 __device__ __forceinline__ void index_stage(int j, int lane, int pos, int bucket, const float* iq, const float* iw,
-                                           const T* cache, float* scores, int* ids) {
-    if (j >= bucket) return;
-    float score = -CUDART_INF_F;
-    if (j <= pos) {
-        const float4 key = index_key(cache,j,lane);
-        score = 0.f;
+                                           const T* cache, uint32_t* scores) {
+    if (j >= bucket || j > pos || pos < top) return;
+    float score = 0.f;
+    const float4 key = index_key(cache,j,lane);
 #pragma unroll
-        for (int h = 0; h < index_heads; ++h) {
-            const auto* q = reinterpret_cast<const float4*>(iq + h * index_dim);
-            const float4 v = q[lane];
-            const float dot = bk::warp_reduce_sum((v.x * key.x + v.y * key.y) + (v.z * key.z + v.w * key.w));
-            score = fmaf(iw[h] * rsqrtf(float(index_dim * index_heads)), fmaxf(dot, 0.f), score);
-        }
+    for (int h = 0; h < index_heads; ++h) {
+        const auto* q = reinterpret_cast<const float4*>(iq + h * index_dim);
+        const float4 v = q[lane];
+        const float dot = bk::warp_reduce_sum((v.x * key.x + v.y * key.y) + (v.z * key.z + v.w * key.w));
+        score = fmaf(iw[h] * rsqrtf(float(index_dim * index_heads)), fmaxf(dot, 0.f), score);
     }
-    if (lane == 0) {
-        scores[j] = score;
-        ids[j] = j;
-    }
+    if (lane == 0) scores[j] = score_key(score);
 }
 
 template<class T>
 __global__ void index_kernel(const int* pos, int bucket, const float* iq, const float* iw,
-                             const T* cache, float* scores, int* ids) {
-    index_stage(blockIdx.x * 8 + threadIdx.x / 32, threadIdx.x % 32, *pos, bucket, iq, iw, cache, scores, ids);
+                             const T* cache, uint32_t* scores) {
+    const int r = blockIdx.y;
+    index_stage(blockIdx.x * 8 + threadIdx.x / 32, threadIdx.x % 32, pos[r], bucket,
+                iq+r*index_heads*index_dim,iw+r*index_heads,cache,scores+r*bucket);
 }
 
 struct Tile {
@@ -226,7 +345,7 @@ template<class T>
 __global__ void tile_kernel(const int* pos, const float* q, const int* ids, const T* cache, Piece* pieces) {
     __shared__ Tile t;
     const int r = blockIdx.z;
-    tile_stage(blockIdx.y, blockIdx.x, threadIdx.x, pos[r], q+r*heads*dim, ids, cache, t, pieces+r*heads*parts);
+    tile_stage(blockIdx.y, blockIdx.x, threadIdx.x, pos[r], q+r*heads*dim, ids ? ids+r*top : nullptr, cache, t, pieces+r*heads*parts);
 }
 
 __device__ __forceinline__ void merge_stage(int head, int tid, int pos, const Piece* pieces, float* coeff, float* out) {
@@ -251,22 +370,17 @@ __global__ void merge_kernel(const int* pos, const Piece* pieces, float* out) {
     merge_stage(blockIdx.x, threadIdx.x, pos[r], pieces+r*heads*parts, coeff, out+r*heads*dim);
 }
 
-size_t sort_bytes(int n) {
-    size_t bytes = 0;
-    check(cub::DeviceRadixSort::SortPairsDescending(nullptr, bytes, (const float*) nullptr, (float*) nullptr,
-                                                    (const int*) nullptr, (int*) nullptr, n));
-    return bytes;
-}
-
-size_t padded(int n) { return (size_t(n) + 63) / 64 * 64; }
-
+// Limit simultaneous index rows to 8 MiB of scores even at one million positions.
+constexpr int max_scores = 2 << 20;
 }  // namespace
 
+void select_positions(const int* pos, const uint32_t* keys, int stride, int* out, int rows, cudaStream_t stream) {
+    select_kernel<<<rows,select_threads,0,stream>>>(pos,keys,stride,out);
+}
+
 size_t attention_scratch_bytes(int capacity) {
-    if (capacity <= top) return query_tile*pieces_bytes;
-    size_t bytes = sort_bytes(capacity);
-    for (int n = 2 * top; n < capacity; n *= 2) bytes = std::max(bytes, sort_bytes(n));
-    return std::max(query_tile*pieces_bytes, pieces_bytes + 4 * padded(capacity) * sizeof(float) + bytes);
+    return query_tile*pieces_bytes + (capacity > top ?
+           size_t(std::min(max_scores,query_tile*capacity)+query_tile*top)*sizeof(uint32_t) : 0);
 }
 
 void attention_store(const int* pos, const float* k, const float* v, const float* ik, uint16_t* cache,
@@ -290,32 +404,26 @@ void attend(const int* pos, int bucket, const float* q, const float* iq, const f
         check(cudaGetLastError());
         return;
     }
-    // Reuse a single index workspace even for the longest supported context.
-    for (int r = 0; r < n; ++r) {
-        int* selected = nullptr;
-        const size_t stride = padded(bucket);
-        auto* scores = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + pieces_bytes);
-        auto* sorted = scores + stride;
-        auto* ids = reinterpret_cast<int*>(sorted + stride);
-        selected = ids + stride;
+    const int step = std::min(query_tile,max_scores/bucket);
+    auto* scores = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(scratch)+query_tile*pieces_bytes);
+    auto* selected = reinterpret_cast<int*>(scores+step*bucket);
+    for (int r = 0; r < n; r += step) {
+        const int count = std::min(n-r,step);
         const float* query = iq + r*index_dim*index_heads;
         const float* weights = iw + r*index_heads;
         if constexpr (std::is_same_v<T,Fp8Row>) {
             // Indexing is complete before the softmax writes its pieces.
             static_assert((index_dim+1)*index_heads*sizeof(float) <= pieces_bytes);
             auto* rounded = static_cast<float*>(scratch);
-            auto* scaled = rounded + index_dim*index_heads;
-            index_query_kernel<<<index_heads,32,0,stream>>>(query,weights,rounded,scaled);
+            auto* scaled = rounded + count*index_dim*index_heads;
+            index_query_kernel<<<count*index_heads,32,0,stream>>>(query,weights,rounded,scaled);
             query = rounded;
             weights = scaled;
         }
-        index_kernel<<<(bucket + 7) / 8, 256, 0, stream>>>(pos+r,bucket,query,weights,kv,scores,ids);
-        // A stable sort preserves lower token positions on equal scores.
-        size_t bytes = sort_bytes(bucket);
-        check(cub::DeviceRadixSort::SortPairsDescending(selected + stride, bytes, scores, sorted, ids,
-                                                       selected, bucket, 0, 32, stream));
-        tile_kernel<<<dim3(parts,heads),dim,0,stream>>>(pos+r,q+r*heads*dim,selected,kv,pieces);
-        merge_kernel<<<heads,dim,0,stream>>>(pos+r,pieces,out+r*heads*dim);
+        index_kernel<<<dim3((bucket+7)/8,count),256,0,stream>>>(pos+r,bucket,query,weights,kv,scores);
+        select_positions(pos+r,scores,bucket,selected,count,stream);
+        tile_kernel<<<dim3(parts,heads,count),dim,0,stream>>>(pos+r,q+r*heads*dim,selected,kv,pieces);
+        merge_kernel<<<dim3(heads,count),dim,0,stream>>>(pos+r,pieces,out+r*heads*dim);
     }
     check(cudaGetLastError());
 }

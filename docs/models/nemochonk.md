@@ -71,6 +71,9 @@ Prompt ingestion processes up to 1,024 rows at a time. Basalt's multi-row BF16 p
 share the dense weights across rows. The expert kernels group routed tokens by expert so a warp
 can reuse the same packed weights. The causal convolution and GDP updates advance in order,
 and each attention query sees only its prefix. Decode captures a CUDA graph per verification width and index capacity.
+Past 2,048 positions the indexer finds the cutoff score with three radix passes. It takes
+earlier positions first on ties and sorts only the 2,048 winners to preserve the order of
+the softmax reductions. Multiple prompt queries share a launch.
 
 The packed experts run directly from either tier. The engine automatically looks for
 `data/profiles/nemochonk-72x512.prof`. Its filename follows the pack's 72 sublayers. Its
@@ -145,7 +148,9 @@ The six ids encode a beginning-of-sequence token followed by “Die Hauptstadt v
 To compare prompt ingestion with serial decode, repeat the engine command with a separate
 diagnostic directory and omit `--diag-serial-prompt`. Compare the two `nemochonk.f32` files
 and the final 262,144 floats of the logit files. The isolated attention test checks batches
-crossing the 2,048-key sparse selection boundary using synthetic projections.
+crossing the 2,048-key sparse selection boundary using synthetic projections. It also checks
+the exact order of selected positions against a CPU partial sort through 1,048,576 synthetic
+scores. This tests selection only at that length.
 The image test additionally needs Pillow, NumPy and opencv-python-headless.
 The window test loads the model three times, comparing generated token IDs and their log
 probabilities with plain decode, MTP and four interleaved slots. It checks both accepted and

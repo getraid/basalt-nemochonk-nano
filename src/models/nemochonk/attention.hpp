@@ -12,6 +12,10 @@ inline constexpr int fp8_row_bytes = 528 + 132;
 
 size_t attention_scratch_bytes(int capacity);
 
+// For each sparse query, emit the 2048 best positions by descending ordered
+// score bits, breaking ties by earlier position. Dense rows ignore the output.
+void select_positions(const int* pos, const uint32_t* keys, int stride, int* out, int rows, cudaStream_t stream);
+
 // Fill or replace just the cache rows, with no attention output.
 void attention_store(const int* pos, const float* k, const float* v, const float* ik,
                      uint16_t* cache, int n, cudaStream_t stream);

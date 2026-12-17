@@ -35,6 +35,7 @@ each row equal weight. The score uses FP64 log-softmax on the recorded FP32 logi
 The two cache modes use the same model weights. All prompts run without speculation. These short
 checks do not exercise sparse selection beyond 2,048 positions, vision, sustained generation or tool use.
 Rerunning BF16 with the shipped profile gave byte-identical FP32 logits across all 405 rows.
+The V2 pack with only the embedded profile reproduced those logits byte for byte.
 
 ### Reproduce
 
@@ -74,7 +75,8 @@ python tests/models/nemochonk/quality.py --work evaluation score --logits evalua
 ```
 
 Each GPU pass uses Basalt's native single-row decode, starting the state over for every input.
-The last argument is an explicit expert profile or `-` for the neutral placement. The scorer records
+The last argument is an explicit expert profile or `-` to use the embedded ranking when available.
+Without either, this test uses neutral placement. The scorer records
 input and logit hashes, per-position top IDs and divergences, and per-prompt summaries.
 
 ## Expert profile

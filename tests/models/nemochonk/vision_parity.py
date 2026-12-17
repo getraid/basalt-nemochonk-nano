@@ -112,3 +112,9 @@ if __name__ == "__main__":
         result = Path(temp) / "rows.bin"
         subprocess.run([binary, image, result, pack], check=True)
         compare(np.fromfile(result, np.float32).reshape(-1, 3072), reference(pp, gw, gh, source), gw, gh)
+        # Exercise the largest scratch layout without materializing a quadratic reference on the GPU.
+        Image.new("RGB", (1540, 1540), (127, 40, 211)).save(image)
+        subprocess.run([binary, image, result, pack], check=True)
+        rows = np.fromfile(result, np.float32).reshape(55 * 56 - 1, 3072)
+        if not np.isfinite(rows).all() or not (rows[55::56] == 17.).all():
+            raise AssertionError("invalid maximum-grid projection")

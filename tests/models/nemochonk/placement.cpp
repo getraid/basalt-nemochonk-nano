@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -30,7 +32,7 @@ void run() {
     check(cudaMalloc(&p.table,n*sizeof(uint8_t*)));
     check(cudaMalloc(&p.counts,2*n*sizeof(uint32_t)));
     check(cudaMalloc(&p.changes,Placement::limit*sizeof(Exchange)));
-    p.init(1,"");
+    p.init(1,{});
     uint8_t *gpu, *ram, *alias;
     check(cudaMalloc(&gpu,bytes));
     check(cudaHostAlloc(&ram,bytes,cudaHostAllocMapped));
@@ -91,9 +93,18 @@ void run() {
     verify(0,a,b);
     Placement reloaded;
     reloaded.counts = p.counts;
-    reloaded.init(1,path.string());
+    reloaded.init(1,basalt::core::FileRange(path.string()));
     require(reloaded.homes[chosen] == 0 && reloaded.homes[0] != 0);
     require(std::count(reloaded.homes.begin(),reloaded.homes.end(),0) == 1);
+    // Exercise a bounded pack section, with unrelated data on both sides.
+    std::ifstream input(path,std::ios::binary);
+    const std::string raw((std::istreambuf_iterator<char>(input)),{});
+    input.close();
+    std::ofstream(path,std::ios::binary) << "prefix" << raw << "tail";
+    Placement embedded;
+    embedded.counts = p.counts;
+    embedded.init(1,basalt::core::FileRange(path.string(),6,raw.size()));
+    require(embedded.homes == reloaded.homes);
     require(std::filesystem::remove(path));
     check(cudaFree(gpu));
     check(cudaFreeHost(ram));

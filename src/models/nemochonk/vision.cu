@@ -19,7 +19,9 @@ using BF = __nv_bfloat16;
 namespace bk = kernels::fp8_tma;
 constexpr int patch = 14, merge = 2, limit = 1540, patch_dim = 3 * patch * patch;
 constexpr int heads = 16, dim = 128, d = heads * dim, hidden = 6144, layers = 30;
+constexpr int max_side = limit / patch, max_patches = max_side * max_side;
 constexpr int tile = 128;
+constexpr size_t attention_weights = d + 4 * d * d;
 constexpr size_t first_weights = d * patch_dim + d;
 constexpr size_t layer_weights = 2 * d + 4 * d * d + 3 * hidden * d;
 constexpr size_t final_weights = d + 4 * d * d + width * d + width * width;
@@ -27,6 +29,12 @@ constexpr char magic[] = "NCPIXTL1";
 constexpr size_t tag = sizeof(magic) - 1;
 constexpr size_t section_bytes = tag + (first_weights + layers * layer_weights + final_weights) * sizeof(BF);
 static_assert(layer_weights >= first_weights && layer_weights >= final_weights);
+// The decoder's scratch is idle during image encoding. Attention uses X, output, Q/K/V,
+// FP32 scores and BF16 probabilities. The MLP reuses the last six buffers for gate and up.
+static_assert(limit % (merge * patch) == 0 && hidden == 3 * d && heads * tile == d);
+static_assert(attention_weights >= d + hidden * d && attention_weights >= first_weights);
+static_assert((attention_weights + 8 * max_patches * d) * sizeof(BF) <= sizeof(Work));
+static_assert((attention_weights + 4 * max_patches * d + final_weights) * sizeof(BF) <= sizeof(Work));
 
 // INTER_AREA uses box integration when both axes shrink. If either grows, it uses
 // two coefficients per axis with the left edge of each output pixel as origin.
@@ -164,8 +172,6 @@ struct Workspace {
     ~Workspace() {
         if (stream) cudaStreamSynchronize(stream);
         if (handle) cublasDestroy(handle);
-        if (arena) cudaFree(arena);
-        if (stream) cudaStreamDestroy(stream);
     }
 
     const BF* upload(size_t elements) {
@@ -183,7 +189,7 @@ struct Workspace {
 
     // All keys are visible to each query. Tile the query axis to bound temporary storage.
     void attend(int n, BF* q, BF* k, BF* v, BF* out) const {
-        auto* scores = reinterpret_cast<float*>(out + n * d);
+        auto* scores = reinterpret_cast<float*>(v + n * d);
         auto* prob = reinterpret_cast<BF*>(scores + heads * tile * n);
         const float scale = 1.f / std::sqrt(float(dim)), one = 1.f, zero = 0.f;
         for (int start = 0; start < n; start += tile) {
@@ -201,44 +207,42 @@ struct Workspace {
     void run(const std::vector<uint8_t>& weights, const std::vector<uint16_t>& patches,
              int nx, int ny, Matrix embedding, std::vector<float>& rows) {
         const int n = nx * ny, size = n * d, cells = n / 4;
-        static_assert(hidden == 3 * d && heads * tile == d);
         source = weights.data();
-        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         check(cublasCreate(&handle));
         check(cublasSetStream(handle, stream));
-        // One layer of weights, two state buffers, QKV/gate and attention/up.
-        check(cudaMalloc(&arena, sizeof(BF) * (layer_weights + 9 * size)));
-        BF* x = arena + layer_weights;
+        BF* x = arena + attention_weights;
         BF* normed = x + size;
         BF* q = normed + size;
         BF* k = q + size;
         BF* v = k + size;
-        BF* attn = v + size;
         check(cudaMemcpyAsync(normed, patches.data(), patches.size() * sizeof(BF), cudaMemcpyHostToDevice, stream));
         const BF* patch_w = upload(first_weights);
         linear(normed, patch_w, x, n, patch_dim, d);
         norm_kernel<<<n, 256, 0, stream>>>(x, patch_w + d * patch_dim, x);
         for (int l = 0; l < layers; ++l) {
-            const BF* a = upload(layer_weights);
+            const BF* a = upload(attention_weights);
             norm_kernel<<<n, 256, 0, stream>>>(x, a, normed);
             a += d;
             linear(normed, a, q, n, d, d);
             linear(normed, a + d * d, k, n, d, d);
             linear(normed, a + 2 * d * d, v, n, d, d);
             rope_kernel<<<size / 512, 256, 0, stream>>>(nx, q, k);
-            attend(n, q, k, v, attn);
-            linear(attn, a + 3 * d * d, q, n, d, d);
+            attend(n, q, k, v, normed);
+            linear(normed, a + 3 * d * d, q, n, d, d);
             residual_kernel<<<size / 256, 256, 0, stream>>>(x, q);
-            const BF* f = a + 4 * d * d;
+            // Each projection consumes its weights before the next upload on this stream.
+            const BF* f = upload(d + hidden * d);
             norm_kernel<<<n, 256, 0, stream>>>(x, f, normed);
-            f += d;
-            linear(normed, f, q, n, d, hidden);
-            linear(normed, f + hidden * d, attn, n, d, hidden);
-            swiglu_kernel<<<n * hidden / 256, 256, 0, stream>>>(q, attn);
-            linear(q, f + 2 * hidden * d, normed, n, hidden, d);
+            BF* up = q + n * hidden;
+            linear(normed, f + d, q, n, d, hidden);
+            linear(normed, upload(hidden * d), up, n, d, hidden);
+            swiglu_kernel<<<n * hidden / 256, 256, 0, stream>>>(q, up);
+            linear(q, upload(hidden * d), normed, n, hidden, d);
             residual_kernel<<<size / 256, 256, 0, stream>>>(x, normed);
             check(cudaGetLastError());
         }
+        // The projector has more weights but needs only the first four activation buffers.
+        arena = x + 4 * size;
         const BF* p = upload(final_weights);
         norm_kernel<<<n, 256, 0, stream>>>(x, p, normed);
         merge_kernel<<<cells * d / 256, 256, 0, stream>>>(normed, nx, q);
@@ -328,7 +332,8 @@ bool Vision::stage(const core::FileRange& section, std::string& err) try {
     return false;
 }
 
-model::Result Vision::encode(const uint8_t* data, size_t bytes, Matrix embedding, std::vector<float>& rows,
+model::Result Vision::encode(const uint8_t* data, size_t bytes, Matrix embedding, Work* scratch, cudaStream_t stream,
+                             std::vector<float>& rows,
                              int& n_rows, model::ImageGrid& grid) const try {
     n_rows = 0;
     grid = {};
@@ -338,7 +343,11 @@ model::Result Vision::encode(const uint8_t* data, size_t bytes, Matrix embedding
     std::string err;
     int nx = 0, ny = 0;
     if (!vision_patches(data, bytes, patches, nx, ny, err)) return {model::Status::Error, "nemochonk: " + err};
+    if (!scratch || nx > max_side || ny > max_side)
+        return {model::Status::Error, "nemochonk vision: invalid workspace or patch grid"};
     Workspace work;
+    work.stream = stream;
+    work.arena = reinterpret_cast<BF*>(scratch);
     work.run(weights_, patches, nx, ny, embedding, rows);
     n_rows = int(rows.size() / width);
     return {};

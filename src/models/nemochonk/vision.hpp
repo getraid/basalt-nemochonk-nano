@@ -15,7 +15,8 @@ public:
     bool stage(const core::FileRange& section, std::string& err);
     bool staged() const { return !weights_.empty(); }
     // Embeddings for the image and the breaks between rows. The template supplies [IMG_END].
-    model::Result encode(const uint8_t* data, size_t bytes, Matrix embedding, std::vector<float>& rows,
+    model::Result encode(const uint8_t* data, size_t bytes, Matrix embedding, Work* scratch, cudaStream_t stream,
+                         std::vector<float>& rows,
                          int& n_rows, model::ImageGrid& grid) const;
 
 private:

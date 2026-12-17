@@ -19,7 +19,7 @@ void check(cudaError_t e) {
 }
 }  // namespace
 
-void Placement::init(int requested, const std::string& profile) {
+void Placement::init(int requested, const core::FileRange& profile) {
     slots = requested;
     homes.assign(total,host);
     addresses.resize(total);
@@ -31,9 +31,10 @@ void Placement::init(int requested, const std::string& profile) {
     if (!profile.empty()) {
         std::string err;
         int64_t count;
-        if (!core::read_expert_profile(core::FileRange(profile),moe_layers,expert_count,prior_,count,err))
+        if (!core::read_expert_profile(profile,moe_layers,expert_count,prior_,count,err))
             throw std::runtime_error(err);
-        log::info("basalt nemochonk", "loaded %zu expert ranks from %s",prior_.size(),profile.c_str());
+        log::info("basalt nemochonk", "loaded %zu expert ranks from %s%s",prior_.size(),
+                  profile.path.c_str(),profile.whole() ? "" : " (embedded)");
         for (auto [l,e] : prior_) {
             if (!left) break;
             homes[l*expert_count+e] = device;

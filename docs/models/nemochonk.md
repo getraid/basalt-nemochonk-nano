@@ -13,7 +13,7 @@ From the repository root in a Visual Studio developer shell with Ninja and CUDA 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=nemochonk -DBUILD_TESTING=ON
 cmake --build build --target basalt python_env
 .venv\Scripts\python tools\convert\convert.py --checkpoint D:\models\Nano --out Nano.basalt
-bin\basalt.exe serve Nano.basalt --host 127.0.0.1 --port 8080 --max-context 32768 --prompt-cache 6 --conversation-cache-mib 768 --vision dynamic --spec 4
+bin\basalt.exe serve Nano.basalt --host 127.0.0.1 --port 8080 --max-context 32768 --conversation-cache-mib 768 --vision dynamic
 ```
 
 The checkpoint directory needs `params.json`, `tekken.json` and the complete consolidated safetensors.
@@ -35,7 +35,10 @@ Earlier text-only packs still run with vision and speculation disabled.
 Use OpenAI-style `image_url` content parts with base64 data URLs for local image requests.
 The encoder merges 2×2 patches, inserts a learned row separator between lines and returns
 the image positions to the decoder. The template supplies the final `[IMG_END]` token so
-consecutive images have distinct spans. The encoder streams one layer at a time from RAM.
+consecutive images have distinct spans. The encoder streams attention and feedforward weights
+from RAM into the session's decoder workspace. It uses the same stream and leaves the expert
+budget unchanged. Even the maximum 110 × 110 patch grid fits in that workspace. Image requests
+still need temporary cuBLAS resources. Omit `--vision dynamic` to skip staging the tower in RAM.
 Video and audio inputs are unsupported.
 
 The OpenAI-compatible endpoint is `/v1/chat/completions`. Use the id from `/v1/models`.
@@ -70,8 +73,10 @@ and each attention query sees only its prefix. Decode captures a CUDA graph per 
 The packed experts run directly from either tier. The engine automatically looks for
 `data/profiles/nemochonk-72x512.prof`. Its filename follows the pack's 72 sublayers. Its
 payload indexes the 28 routed layers in execution order and 512 experts per layer.
-Use `--expert-profile PATH` for another ranking. Without a file, initial slots are distributed
-evenly across layers. Routing frequencies from
+The V2 release adds the same ranking in the optional `experts.profile` section. The container
+format stays at version 2. Loading prefers `--expert-profile PATH`, then an existing learned
+profile, then the engine's installed file, then the embedded copy. Older packs still work.
+With no ranking the engine distributes initial slots evenly across layers. Routing frequencies from
 prompts and generation drive bounded swaps of cold device and popular mapped experts between
 passes. Rankings decay with a half-life of 1,024 processed rows. The graph retains its address
 table and routing choices stay unchanged. To save a personal order, run the server with

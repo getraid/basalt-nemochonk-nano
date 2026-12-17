@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nano.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include <chrono>
 
@@ -25,7 +26,7 @@ struct Placement {
     std::vector<const uint8_t*> addresses;
     model::ModelSession::ExpertCounts stats;
 
-    void init(int requested, const std::string& profile);
+    void init(int requested, const core::FileRange& profile);
     void observe(int rows, bool end, cudaStream_t stream);
     void refresh(cudaStream_t stream);
     void enable_save(const std::string& path, double minutes);

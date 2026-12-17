@@ -144,7 +144,7 @@ public:
         if (req.draft) bind_mtp(src);
         size_t free = 0, total = 0;
         const int base = req.vram_reserve_given ? std::max(0,req.vram_reserve_mib) : 1024;
-        const uint64_t reserve = uint64_t(base + (req.vision ? 1024 : 0))<<20;
+        const uint64_t reserve = uint64_t(base)<<20;
         const bool fp8 = req.kv == "fp8";
         const uint64_t cache_bytes = uint64_t(context_)*(kv_layers*(fp8 ? fp8_row_bytes : 1280)+int(req.draft)*1280);
         const uint64_t draft_bytes = req.draft ? layer_bytes : 0;
@@ -194,7 +194,12 @@ public:
         }
         if (slots > room)
             return {Status::Refused,"nemochonk: only "+std::to_string(room)+" expert slots fit in free VRAM"};
-        place_.init(slots,req.expert_profile);
+        // The usual CLI, learned and installed profiles take precedence over a pack's portable copy.
+        const auto profile = req.expert_profile.empty() ? pack.range("experts.profile")
+                                                       : core::FileRange(req.expert_profile);
+        if (!profile.whole() && profile.bytes > 5*sizeof(uint32_t)+Placement::total*8)
+            return {Status::Refused,"nemochonk: oversized embedded expert profile"};
+        place_.init(slots,profile);
         place_.enable_save(req.expert_profile_save,req.expert_profile_save_min);
         const uint64_t ram = uint64_t(Placement::total-slots)*kExpertBytes, avail = platform::available_memory();
         if ((req.resident_budget && ram > req.resident_budget) ||

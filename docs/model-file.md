@@ -1,8 +1,9 @@
 # `.basalt` model file
 
 One file holds everything the engine, the server and the vision sidecar load: weights, tokenizer and chat template, MTP or DSpark
-drafter, 8-bit hyper-connection copies, vision projector, and the GGUF metadata with default sampling. Flags and the expert profile are
-not in it.
+drafter, 8-bit hyper-connection copies, vision projector, and the GGUF metadata with default sampling.
+Flags stay external. Expert profiles normally ship with the engine. This fork's
+[NemoChonk](models/nemochonk.md) packs can also carry a portable copy in `experts.profile`.
 
 - **Layout:** a 64 KiB header (magic `BASALTMF`, version 2 for one file and 3 for parts, up to 511 named sections with offset, size and SHA-256), then sections aligned
   to 2 MiB; a pack too large for one file comes in [parts](#packs-in-parts). Authoritative: [model_format.hpp](../include/basalt/core/model_format.hpp).

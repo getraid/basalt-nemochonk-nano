@@ -54,7 +54,6 @@ class Session final : public CheckpointSession {
     const Mtp* mtp_;
     const int window_;
     Recurrent* snapshots_ = nullptr;
-    float* image_ = nullptr;
     int* positions_ = nullptr;
     int* proposals_ = nullptr;
     float *confidence_ = nullptr, *draft_h_ = nullptr, *draft_logits_ = nullptr;
@@ -112,8 +111,8 @@ class Session final : public CheckpointSession {
         if (pos < 0 || rows < 1 || rows > prompt_rows || pos > context_-rows)
             throw std::runtime_error("row range outside the context");
         if (image) {
-            if (!image_) throw std::runtime_error("images require --vision dynamic");
-            check(cudaMemcpyAsync(image_,image,size_t(rows)*width*sizeof(float),cudaMemcpyHostToDevice,st_));
+            if (!vision_) throw std::runtime_error("images require --vision dynamic");
+            check(cudaMemcpyAsync(w_->x,image,size_t(rows)*width*sizeof(float),cudaMemcpyHostToDevice,st_));
         } else {
             for (int i = 0; i < rows; ++i)
                 if (tokens[i] < 0 || tokens[i] >= vocab) throw std::runtime_error("invalid token");
@@ -151,7 +150,7 @@ class Session final : public CheckpointSession {
         if (capture) {
             if (!graph.launch(st_,err)) throw std::runtime_error(err);
         } else {
-            body(bucket,rows,decode && rows > 1,image ? image_ : nullptr);
+            body(bucket,rows,decode && rows > 1,image ? w_->x : nullptr);
             check(cudaGetLastError());
         }
         // Pair t is (target hidden[t], input[t+1]). Slot zero carries the
@@ -160,8 +159,11 @@ class Session final : public CheckpointSession {
             read_wide(w_->streams[0],net_.readout,mtp_hidden_+width,rows,st_);
             const int skip = pos == 0 ? 1 : 0;
             if (rows > skip) {
+                // The target has reused x. Stage just the image rows paired with MTP hidden states.
+                if (image) check(cudaMemcpyAsync(w_->x,image+skip*width,size_t(rows-skip)*width*sizeof(float),
+                                                 cudaMemcpyHostToDevice,st_));
                 mtp_cache(*mtp_,net_.embedding,w_->input.tokens+skip,mtp_hidden_+skip*width,
-                          positions_+(pos+skip-1),draft_kv(),w_,rows-skip,st_,image ? image_+skip*width : nullptr);
+                          positions_+(pos+skip-1),draft_kv(),w_,rows-skip,st_,image ? w_->x : nullptr);
             }
             check(cudaMemcpyAsync(mtp_hidden_,mtp_hidden_+rows*width,width*sizeof(float),cudaMemcpyDeviceToDevice,st_));
         }
@@ -197,7 +199,6 @@ public:
         }
         states_ = buffers_.take<Recurrent>();
         if (window_ > 1) snapshots_ = buffers_.take<Recurrent>(window_-1);
-        if (vision_) image_ = buffers_.take<float>(prompt_rows*width);
         if (mtp_) {
             mtp_hidden_ = buffers_.take<float>(size_t(prompt_rows+1)*width);
             draft_h_ = buffers_.take<float>(width);
@@ -232,7 +233,7 @@ public:
     Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& count,
                         model::ImageGrid& grid) override {
         if (!vision_) return error("use --vision dynamic with a vision pack");
-        return vision_->encode(data,bytes,net_.embedding,rows,count,grid);
+        return vision_->encode(data,bytes,net_.embedding,w_,st_,rows,count,grid);
     }
     Result prefill_embeddings(const float* rows, int n, int64_t pos, model::ImageGrid) override try {
         if (!rows || n < 1 || pos < 0 || pos > context_-n) return error("invalid vision span");

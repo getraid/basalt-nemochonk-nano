@@ -119,6 +119,9 @@ def build(args):
         if not args.no_vision:
             pack["vision"] = {"projector":"pixtral", "encoder":"nemochonk"}
         w.add_bytes("meta", json.dumps(pack, ensure_ascii=False, separators=(",",":")).encode())
+        # A portable copy of the fork's calibrated order for installs without data/profiles.
+        profile = Path(__file__).resolve().parents[2] / "data/profiles/nemochonk-72x512.prof"
+        w.add_file("experts.profile", str(profile))
         w.close()
         sections.publish_pack(partial, out, args.force)
     finally:

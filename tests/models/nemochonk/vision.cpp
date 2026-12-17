@@ -42,7 +42,14 @@ void run(int argc, char** argv) {
     int n = 0;
     std::vector<float> rows;
     model::ImageGrid grid;
-    const auto result = vis.encode(file.data(), file.size(), embedding, rows, n, grid);
+    Work* scratch = nullptr;
+    cudaStream_t stream = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&scratch), sizeof(Work)) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess)
+        throw std::runtime_error("test workspace allocation failed");
+    const auto result = vis.encode(file.data(), file.size(), embedding, scratch, stream, rows, n, grid);
+    cudaStreamDestroy(stream);
+    cudaFree(scratch);
     cudaFree(embedding);
     if (!result.ok()) throw std::runtime_error(result.message);
     if (!n || rows.size() != size_t(n) * width) throw std::runtime_error("bad projector shape");

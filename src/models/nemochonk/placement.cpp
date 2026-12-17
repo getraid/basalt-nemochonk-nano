@@ -3,6 +3,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,12 +29,12 @@ void Placement::init(int requested, const std::string& profile) {
     since_map_.resize(total);
     int left = slots;
     if (!profile.empty()) {
-        std::vector<std::pair<int32_t,int32_t>> ranked;
         std::string err;
         int64_t count;
-        if (!core::read_expert_profile(core::FileRange(profile),moe_layers,expert_count,ranked,count,err))
+        if (!core::read_expert_profile(core::FileRange(profile),moe_layers,expert_count,prior_,count,err))
             throw std::runtime_error(err);
-        for (auto [l,e] : ranked) {
+        log::info("basalt nemochonk", "loaded %zu expert ranks from %s",prior_.size(),profile.c_str());
+        for (auto [l,e] : prior_) {
             if (!left) break;
             homes[l*expert_count+e] = device;
             --left;
@@ -64,6 +65,7 @@ void Placement::refresh(cudaStream_t stream) {
 
 void Placement::observe(int rows, bool end, cudaStream_t stream) {
     pending_ += rows;
+    changed_ |= rows > 0;
     dirty_ |= rows > 0;
     if (pending_ < (end ? 16 : 128)) return;
     refresh(stream);
@@ -101,6 +103,33 @@ void Placement::observe(int rows, bool end, cudaStream_t stream) {
     check(cudaGetLastError());
     check(cudaMemcpyAsync(table,addresses.data(),total*sizeof(uint8_t*),cudaMemcpyHostToDevice,stream));
     check(cudaStreamSynchronize(stream));
+}
+
+void Placement::enable_save(const std::string& path, double minutes) {
+    destination_ = path;
+    interval_ = minutes;
+    saved_at_ = std::chrono::steady_clock::now();
+}
+
+void Placement::save(bool final) noexcept {
+    if (destination_.empty() || !changed_) return;
+    using Minutes = std::chrono::duration<double,std::ratio<60>>;
+    if (!final && (interval_ <= 0 || std::chrono::steady_clock::now()-saved_at_ < Minutes(interval_))) return;
+    try {
+        // All prompt and decode visits since startup. The profile is usable at
+        // different VRAM budgets, independent of which slots started resident.
+        refresh(nullptr);
+        std::vector<double> visits(routed_.begin(),routed_.begin()+total);
+        const auto ranked = core::rank_learned_profile(moe_layers,expert_count,{},visits,prior_);
+        std::string err;
+        saved_at_ = std::chrono::steady_clock::now();
+        if (!core::write_expert_profile(destination_,moe_layers,expert_count,ranked,err))
+            throw std::runtime_error(err);
+        log::info("basalt nemochonk","expert profile saved to %s",destination_.c_str());
+        changed_ = false;
+    } catch (const std::exception& e) {
+        log::warn("basalt nemochonk","expert profile save failed: %s",e.what());
+    }
 }
 
 void Placement::map(int64_t& size, std::vector<uint8_t>& cells, std::vector<uint32_t>& hits) {

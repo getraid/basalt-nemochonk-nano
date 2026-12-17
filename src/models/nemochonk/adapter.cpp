@@ -107,7 +107,10 @@ class Loaded final : public model::LoadedModel {
         return p;
     }
 public:
-    ~Loaded() override { for (void* p : owned_) cudaFree(p); }
+    ~Loaded() override {
+        place_.save(true);
+        for (void* p : owned_) cudaFree(p);
+    }
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return context_; }
 
@@ -192,6 +195,7 @@ public:
         if (slots > room)
             return {Status::Refused,"nemochonk: only "+std::to_string(room)+" expert slots fit in free VRAM"};
         place_.init(slots,req.expert_profile);
+        place_.enable_save(req.expert_profile_save,req.expert_profile_save_min);
         const uint64_t ram = uint64_t(Placement::total-slots)*kExpertBytes, avail = platform::available_memory();
         if ((req.resident_budget && ram > req.resident_budget) ||
             (avail && ram > core::ram_tier_room(avail,core::kPostPlanHostBytes,true)))

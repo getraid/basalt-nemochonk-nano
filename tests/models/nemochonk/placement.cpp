@@ -1,9 +1,11 @@
 #include "models/nemochonk/placement.hpp"
 #include "models/nemochonk/experts.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -74,6 +76,25 @@ void run() {
     require(size == n && std::accumulate(routed.begin(),routed.end(),0) == 8);
     p.map(size,homes,routed);
     require(std::accumulate(routed.begin(),routed.end(),0) == 0);
+    // The exported order uses visit counts, even when swaps were frozen.
+    // At a smaller budget the new top expert must displace the initial resident.
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("nano-experts-" + std::to_string(basalt::platform::process_id()) + ".prof");
+    require(!std::filesystem::exists(path));
+    p.enable_save(path.string(),0);
+    p.frozen = true;
+    counts[chosen] = 999;
+    step();
+    p.save(false);
+    require(!std::filesystem::exists(path));
+    p.save(true);
+    verify(0,a,b);
+    Placement reloaded;
+    reloaded.counts = p.counts;
+    reloaded.init(1,path.string());
+    require(reloaded.homes[chosen] == 0 && reloaded.homes[0] != 0);
+    require(std::count(reloaded.homes.begin(),reloaded.homes.end(),0) == 1);
+    require(std::filesystem::remove(path));
     check(cudaFree(gpu));
     check(cudaFreeHost(ram));
     check(cudaFree(p.table));

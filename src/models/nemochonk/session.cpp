@@ -374,7 +374,10 @@ public:
         return {};
     }
     std::pair<int,int> routed_experts() const override { return {expert_count,kExpertTopK}; }
-    void between_requests() override { place_.observe(0,true,st_); }
+    void between_requests() override {
+        place_.observe(0,true,st_);
+        place_.save(false);
+    }
     ExpertCounts expert_counts() const override {
         place_.refresh(st_);
         return place_.stats;

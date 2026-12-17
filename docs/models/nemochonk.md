@@ -67,12 +67,17 @@ share the dense weights across rows. The expert kernels group routed tokens by e
 can reuse the same packed weights. The causal convolution and GDP updates advance in order,
 and each attention query sees only its prefix. Decode captures a CUDA graph per verification width and index capacity.
 
-The packed experts run directly from either tier. An optional `--expert-profile` uses Basalt's
-binary ranking with 28 routed-layer indices in execution order and 512 experts per layer.
-Without a profile, slots start evenly distributed across the layers. Routing frequencies from
+The packed experts run directly from either tier. The engine automatically looks for
+`data/profiles/nemochonk-72x512.prof`. Its filename follows the pack's 72 sublayers. Its
+payload indexes the 28 routed layers in execution order and 512 experts per layer.
+Use `--expert-profile PATH` for another ranking. Without a file, initial slots are distributed
+evenly across layers. Routing frequencies from
 prompts and generation drive bounded swaps of cold device and popular mapped experts between
 passes. Rankings decay with a half-life of 1,024 processed rows. The graph retains its address
-table and routing choices stay unchanged. Counts are local to the running engine.
+table and routing choices stay unchanged. To save a personal order, run the server with
+`--expert-profile-save PATH` using a separate writable file. This records the cumulative
+frequency ranking on exit and every 10 minutes between requests. The next start reads it
+unless `--expert-profile` names a different file. See [fidelity and calibration](../precision/nemochonk.md).
 
 The active slot's checkpoints each contain about 30.2 MiB of recurrent state and convolution
 history. KV and index rows stay on the card until a conversation is parked. Set
